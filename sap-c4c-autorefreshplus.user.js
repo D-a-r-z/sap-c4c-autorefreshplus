@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         SAP C4C - Auto-refresh Plus
-// @version      2.26.001
+// @version      2.26.003
 // @description  Autorrefresco y mejoras visuales para tickets en SAP C4C.
 // @author       Darz
 // @match        https://*.crm.ondemand.com/*
@@ -16,12 +16,14 @@
     // =========================================================================
     // 1. METADATOS Y CONTROL DE VERSIÓN / INSTANCIA ÚNICA
     // =========================================================================
-    const SCRIPT_VERSION = '2.26.001';
-    const SCRIPT_BUILD   = 2260001; // Representación numérica para comparación secuencial
+    const SCRIPT_VERSION = '2.26.003';
+    const SCRIPT_BUILD   = 2260003; // Representación numérica para comparación secuencial
 
     if (typeof window.__c4cARInstance !== 'undefined' && window.__c4cARInstance >= SCRIPT_BUILD) {
         return;
     }
+
+    window.__c4cARDispose?.();
 
     // Cancelar cualquier temporizador, worker u observador previo en la ventana
     if (window.__c4cARTimer) {
@@ -47,7 +49,8 @@
     const INTERVALOS_VALIDOS = [20, 30, 60, 120, 180, 300, 600];
 
     function obtenerIntervaloInicial() {
-        const guardado = localStorage.getItem(STORAGE_KEY_INTERVALO);
+        let guardado;
+        try { guardado = localStorage.getItem(STORAGE_KEY_INTERVALO); } catch { return INTERVALO_DEFAULT; }
         if (!guardado) return INTERVALO_DEFAULT;
 
         const num = parseInt(guardado, 10);
@@ -58,8 +61,17 @@
     let proximoRefresco = Date.now() + (intervaloSegundos * 1000);
     let autoRefreshActivo = true;
     let refrescoEnCurso = false; // Mutex anti-solapamiento de refrescos
-    let enTicketPrevio = false;
-    let autoPausadoPorTicket = false;
+    let filtroEnCurso = false;
+    let errorLeer = '';
+    const filtrosPreviosLeer = new WeakMap();
+    const COLUMNA_OBSERVACIONES = '138f4c472db4a2f9c15b6847158dcfdf-column';
+    let motivoPausa = '';
+    let restantePausado = null;
+    let ultimoEstado = '';
+    let destruido = false;
+    let cambiosVisuales = true;
+    let ultimaRevisionVisual = 0;
+    const eventos = new AbortController();
 
     const ICONO_REFRESH_SVG = `
         <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="display: block; margin-right: 4px; flex-shrink: 0;">
@@ -97,11 +109,20 @@
                     vertical-align: middle !important;
                     user-select: none !important;
                     position: relative !important;
-                    margin: 0 6px !important;
+                    margin: 0 0 0 auto !important;
+                    flex-shrink: 0 !important;
                     padding: 0 !important;
                     height: 32px !important;
                     box-sizing: border-box !important;
                     gap: 4px !important;
+                }
+
+                /* En monitores muy anchos, evita que la barra nativa se estire
+                 * indefinidamente y desplace sus acciones demasiado hacia la izquierda. */
+                @media (min-width: 1800px) {
+                    .sapClientMALPToolbarRow {
+                        max-width: 640px !important;
+                    }
                 }
 
                 .c4c-widget-btn {
@@ -156,6 +177,16 @@
                     color: #346187 !important;
                     font-variant-numeric: tabular-nums !important;
                     white-space: nowrap !important;
+                    font-family: inherit !important;
+                    font-size: 11px !important;
+                    font-weight: 600 !important;
+                    font-style: normal !important;
+                    letter-spacing: normal !important;
+                }
+
+                .c4c-widget-inner bdi {
+                    font: inherit !important;
+                    line-height: 1 !important;
                 }
 
                 .c4c-widget-btn:hover .c4c-widget-inner {
@@ -191,7 +222,10 @@
                     border-radius: 4px !important;
                     padding: 0 6px !important;
                     font-size: 11px !important;
-                    font-weight: 500 !important;
+                    font-family: inherit !important;
+                    font-weight: 600 !important;
+                    font-style: normal !important;
+                    letter-spacing: normal !important;
                     outline: none !important;
                     box-sizing: border-box !important;
                     display: inline-flex !important;
@@ -202,8 +236,7 @@
                     border: 1px solid #bfbfbf !important;
                 }
 
-                #c4c-mas-btn-pause,
-                #c4c-mas-btn-refresh {
+                #c4c-mas-btn-pause {
                     width: 34px !important;
                     height: 32px !important;
                     display: inline-flex !important;
@@ -212,8 +245,7 @@
                     box-sizing: border-box !important;
                 }
 
-                #c4c-mas-btn-pause .c4c-widget-inner,
-                #c4c-mas-btn-refresh .c4c-widget-inner {
+                #c4c-mas-btn-pause .c4c-widget-inner {
                     width: 32px !important;
                     min-width: 32px !important;
                     max-width: 32px !important;
@@ -221,6 +253,26 @@
                     padding: 0 !important;
                     box-sizing: border-box !important;
                 }
+
+                #c4c-leer-btn .c4c-widget-inner {
+                    min-width: 62px !important;
+                    padding: 0 8px !important;
+                    gap: 4px !important;
+                    font-weight: 600 !important;
+                }
+                #c4c-leer-btn[aria-pressed="true"] .c4c-widget-inner {
+                    background-color: #346187 !important;
+                    border-color: #346187 !important;
+                    color: #ffffff !important;
+                }
+                #c4c-leer-btn[aria-pressed="true"] .c4c-widget-inner::before {
+                    content: '✓';
+                }
+                .c4c-widget-btn:focus-visible .c4c-widget-inner {
+                    outline: 2px solid #346187 !important;
+                    outline-offset: 2px !important;
+                }
+                .c4c-widget-btn:disabled { cursor: default !important; opacity: .6; }
 
                 /* -------------------------------------------------------------
                  * 2. BADGES DE PRIORIDAD (.box-text / [class*="boxcolor-"])
@@ -247,16 +299,33 @@
 
                 /* -------------------------------------------------------------
                  * 3. COLUMNA NIVEL (Processing priority -> Nivel)
-                 * ÚNICAMENTE centrado visual del contenido de texto
-                 * CERO control de anchos: ni width, min-width, max-width, flex ni padding
+                 * Ancho compacto aplicado solo a esta columna y sus celdas vinculadas
                  * ------------------------------------------------------------- */
+                th.c4c-col-nivel,
+                td.c4c-col-nivel {
+                    width: 52px !important;
+                    min-width: 52px !important;
+                    max-width: 52px !important;
+                    padding-left: 4px !important;
+                    padding-right: 4px !important;
+                    box-sizing: border-box !important;
+                    overflow: hidden !important;
+                }
+
+                /* La cabecera conserva el mismo margen interior que las demás;
+                 * el padding de las celdas se mantiene para centrar P1/P2/P3. */
                 th.c4c-col-nivel {
-                    text-align: center !important;
+                    padding-left: 0 !important;
+                    padding-right: 0 !important;
+                }
+
+                th.c4c-col-nivel {
+                    text-align: left !important;
                 }
 
                 th.c4c-col-nivel .sapMLabel,
                 th.c4c-col-nivel bdi {
-                    text-align: center !important;
+                    text-align: left !important;
                 }
 
                 td.c4c-col-nivel {
@@ -264,10 +333,17 @@
                 }
 
                 td.c4c-col-nivel .sapClientBaseControlsCoreOberonComposite {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    max-width: 100% !important;
+                    box-sizing: border-box !important;
                     justify-content: center !important;
                 }
 
                 td.c4c-col-nivel .sapMText {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    max-width: 100% !important;
                     text-align: center !important;
                 }
             `;
@@ -284,72 +360,33 @@
      * Renombra el texto visible a "Nivel" y aplica centrado visual sin tocar anchos ni layout.
      */
     function normalizarColumnaNivel() {
-        // 1. Localización por identificador persistente del modelo SAP UI5 (o fallback a texto)
-        const nivelTh = document.querySelector('th[data-column-id*="48c36193756d68d0ebfe9bd069f6572e"], th[data-sap-automation-id*="48c36193756d68d0ebfe9bd069f6572e"]') ||
-            Array.from(document.querySelectorAll('th, .sapMColumnHeader, .sapMTableTH')).find(th => {
-                const txt = (th.textContent || '').trim().toLowerCase();
-                return txt === 'nivel' || txt.includes('processing priority') || txt.includes('prioridad de procesamiento');
-            });
-
-        if (!nivelTh) return;
-
-        const thElement = nivelTh.closest('th') || nivelTh;
-
-        // 2. Renombrar texto visible a "Nivel" si muestra el nombre en inglés
-        const bdi = thElement.querySelector('bdi') || thElement.querySelector('.sapMText') || thElement.querySelector('.sapMLabel') || thElement;
-        if (bdi && bdi.textContent.trim() !== 'Nivel') {
-            bdi.textContent = 'Nivel';
-        }
-
-        if (!thElement.classList.contains('c4c-col-nivel')) {
-            thElement.classList.add('c4c-col-nivel');
-        }
-
-        // 3. Localizar las celdas TD vinculadas exactamente a este TH por headers o data-sap-ui-column (asociación nativa W3C / UI5)
-        const thId = thElement.id;
-        let tdCells = [];
-        if (thId) {
-            tdCells = Array.from(document.querySelectorAll(`td[headers~="${thId}"], td[data-sap-ui-column="${thId}"]`));
-        }
-
-        // Fallback semántico si la tabla está en mitad de un re-renderizado
-        if (tdCells.length === 0) {
-            const spans = document.querySelectorAll('span.sapMText[title*="Processing priority"], span.sapMText[title*="prioridad de procesamiento"]');
-            tdCells = Array.from(spans).map(s => s.closest('td')).filter(Boolean);
-        }
-
-        // 4. Aplicar clase de centrado exclusivamente a las celdas pertenecientes a Nivel
-        tdCells.forEach(td => {
-            if (!td.classList.contains('c4c-col-nivel')) {
-                td.classList.add('c4c-col-nivel');
+        const root = document.getElementById('mainShell-container-canvas') || document.body;
+        if (!root) return;
+        const cabeceras = Array.from(root.querySelectorAll('th')).filter(th => {
+            const identidad = (th.getAttribute('data-column-id') || '') + (th.getAttribute('data-sap-automation-id') || '');
+            const texto = th.textContent.trim().toLowerCase();
+            return identidad.includes('48c36193756d68d0ebfe9bd069f6572e') ||
+                ['nivel', 'processing priority', 'prioridad de procesamiento'].includes(texto);
+        });
+        const ids = new Set(cabeceras.map(th => th.id).filter(Boolean));
+        for (const th of cabeceras) {
+            // No reemplazar el TH completo: contiene controles nativos de ordenación.
+            // SAP suele envolver el texto en un <bdi> dentro de .sapMLabel.
+            // Cambiar solo el nodo de texto conserva los controles de redimensionado.
+            const etiqueta = th.querySelector('bdi') || th.querySelector('.sapMText, .sapMLabel');
+            if (etiqueta && etiqueta.textContent.trim() !== 'Nivel') {
+                etiqueta.textContent = 'Nivel';
             }
+            if (!th.classList.contains('c4c-col-nivel')) th.classList.add('c4c-col-nivel');
+        }
+        const cabecerasSet = new Set(cabeceras);
+        root.querySelectorAll('th.c4c-col-nivel').forEach(th => {
+            if (!cabecerasSet.has(th)) th.classList.remove('c4c-col-nivel');
         });
-
-        // 5. Limpieza de seguridad: garantizar que ninguna otra columna conserve la clase
-        document.querySelectorAll('th.c4c-col-nivel').forEach(th => {
-            if (th !== thElement) th.classList.remove('c4c-col-nivel');
-        });
-        document.querySelectorAll('td.c4c-col-nivel').forEach(td => {
-            if (!tdCells.includes(td)) td.classList.remove('c4c-col-nivel');
-        });
-    }
-
-    /**
-     * Asegura la uniformidad de 78px en badges de prioridad conservando el tema SAP
-     */
-    function normalizarBadgesPrioridad() {
-        const boxEls = document.querySelectorAll('.box-text, [class*="boxcolor-"]');
-        boxEls.forEach(el => {
-            if (el.style.width !== '78px') {
-                el.style.setProperty('width', '78px', 'important');
-                el.style.setProperty('min-width', '78px', 'important');
-                el.style.setProperty('max-width', '78px', 'important');
-                el.style.setProperty('display', 'inline-flex', 'important');
-                el.style.setProperty('justify-content', 'center', 'important');
-                el.style.setProperty('align-items', 'center', 'important');
-                el.style.setProperty('text-align', 'center', 'important');
-                el.style.setProperty('box-sizing', 'border-box', 'important');
-            }
+        root.querySelectorAll('td[headers], td[data-sap-ui-column], td.c4c-col-nivel').forEach(td => {
+            const pertenece = (td.getAttribute('headers') || '').split(/\s+/).some(id => ids.has(id)) ||
+                ids.has(td.getAttribute('data-sap-ui-column'));
+            if (td.classList.contains('c4c-col-nivel') !== pertenece) td.classList.toggle('c4c-col-nivel', pertenece);
         });
     }
 
@@ -357,152 +394,242 @@
     // 5. LOCALIZACIÓN DE ELEMENTOS DEL DOM DE SAP C4C (TOOLBARS Y ACCIONES)
     // =========================================================================
 
+    function esVisible(el) {
+        return !!el?.isConnected && !!el.getClientRects().length &&
+            !el.closest('[hidden], [aria-hidden="true"]') &&
+            getComputedStyle(el).visibility !== 'hidden';
+    }
+
+    function habilitado(el) {
+        return esVisible(el) && !el.disabled && !el.closest('[aria-disabled="true"], .sapMBtnDisabled');
+    }
+
+    function obtenerBarraLista() {
+        return Array.from(document.querySelectorAll('.sapClientMALPToolbarRow, #mainShell-container-canvas .sapClientMALPToolbar')).find(esVisible) || null;
+    }
+
     function obtenerBarraHerramientas() {
-        // En cabecera de ticket (vista de detalle o modificación)
-        const ticketToolbar = document.querySelector('.sapClientMODHRightIcons [role="toolbar"], .sapClientMODHRightIcons .sapMTB, .sapClientMODHeader [role="toolbar"], .sapClientMODHeader .sapMTB');
-        if (ticketToolbar && (ticketToolbar.offsetWidth > 0 || ticketToolbar.offsetHeight > 0)) {
-            return ticketToolbar;
-        }
-
-        // En vista general de lista de tickets
-        return document.querySelector('.sapClientMALPToolbarRow') ||
-               document.querySelector('#mainShell-container-canvas .sapClientMALPToolbar') ||
-               document.querySelector('#mainShell-container-canvas [role="toolbar"]');
+        return Array.from(document.querySelectorAll('.sapClientMODHRightIcons [role="toolbar"], .sapClientMODHeader .sapMTB')).find(esVisible) || obtenerBarraLista();
     }
 
-    function obtenerAnclaToolbar(toolbar) {
-        if (!toolbar) return null;
-
-        // En la cabecera del ticket: anclar antes del primer botón de acción SAP ([✏️] o [💾])
-        const esCabeceraTicket = toolbar.closest('.sapClientMODHeader, .sapClientMODHRightIcons, .sapClientExpandEmbedPaneHeaderToolbarClass');
-        if (esCabeceraTicket) {
-            const botonesSAP = Array.from(toolbar.querySelectorAll('button, .sapMBtn')).filter(b => !b.closest('#c4c-toolbar-mas-container'));
-            if (botonesSAP.length > 0) {
-                return botonesSAP[0];
-            }
-        }
-
-        // En el listado general de tickets: anclar antes del botón "Más"
-        let mas = toolbar.querySelector('.sapMClientNewUIQVOverflowButton, [id*="actionbuttonmenu"]');
-        if (!mas) {
-            const botones = Array.from(toolbar.querySelectorAll('button, .sapMBtn')).filter(b => b.id !== 'c4c-timer-btn' && !b.id.startsWith('c4c-'));
-            mas = botones.find(b => {
-                const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
-                return txt === 'más' || txt === 'mas';
-            });
-        }
-        if (mas) return mas;
-
-        const botones = Array.from(toolbar.querySelectorAll('button, .sapMBtn')).filter(b => b.id !== 'c4c-timer-btn' && !b.id.startsWith('c4c-'));
-        return botones.length > 0 ? botones[botones.length - 1] : null;
+    function obtenerBotonActualizar(root) {
+        if (!root) return null;
+        return Array.from(root.querySelectorAll('button, [role="button"], [role="menuitem"]')).find(b => {
+            if (b.closest('#c4c-toolbar-mas-container') || !habilitado(b)) return false;
+            const texto = (b.textContent || '').trim().toLowerCase();
+            const identidad = [texto, b.title, b.getAttribute('aria-label')].join(' ').toLowerCase();
+            // Examinar OWS ANTES de normalizar y aceptar solo nombres exactos.
+            return !identidad.includes('ows') && /^(actualizar|refresh)$/.test(texto);
+        }) || null;
     }
 
-    function obtenerBotonActualizar() {
-        // 1. Buscar en menús desplegables / popups activos
-        const popups = Array.from(document.querySelectorAll('.sapMPopover, .sapMActionSheet, [role="menu"], [role="dialog"]'));
-        for (const popup of popups) {
-            const items = Array.from(popup.querySelectorAll('bdi, span, button, a, li'));
-            const el = items.find(b => {
-                const texto = (b.textContent || '').replace(/\(.*?\)/g, '').trim().toLowerCase();
-                return (texto === 'actualizar' || texto === 'refresh') && !texto.includes('ows');
-            });
-            if (el) {
-                const boton = el.closest('button, [role="button"], .sapMBtn, [role="menuitem"], li') || el.parentElement;
-                return { bdi: el, boton };
-            }
-        }
-
-        // 2. Buscar en la barra de herramientas activa
-        const toolbar = obtenerBarraHerramientas();
-        if (toolbar) {
-            const items = Array.from(toolbar.querySelectorAll('bdi, span, button, a'));
-            const el = items.find(b => {
-                const texto = (b.textContent || '').replace(/\(.*?\)/g, '').trim().toLowerCase();
-                return (texto === 'actualizar' || texto === 'refresh') && !texto.includes('ows');
-            });
-            if (el) {
-                const boton = el.closest('button, [role="button"], .sapMBtn, li') || el.parentElement;
-                return { bdi: el, boton };
-            }
-        }
-
-        return null;
-    }
-
-    // =========================================================================
-    // 6. MOTOR DE AUTORREFRESCO (DISPARADOR Y SALVAGUARDAS)
-    // =========================================================================
-
-    function dispararClickNativo(elemento) {
-        if (!elemento) return;
-        ['mousedown', 'mouseup', 'click'].forEach(tipo => {
-            elemento.dispatchEvent(new MouseEvent(tipo, { bubbles: true, cancelable: true, view: window }));
-        });
-    }
-
-    function ejecutarRefresco() {
-        if (refrescoEnCurso) return;
-        refrescoEnCurso = true;
-
-        // Reiniciar inmediatamente el reloj para evitar llamadas dobles
-        proximoRefresco = Date.now() + (intervaloSegundos * 1000);
-        actualizarTemporizador();
-
-        const contexto = obtenerBotonActualizar();
-
-        if (contexto && contexto.boton) {
-            [contexto.boton, contexto.bdi].forEach(el => {
-                if (el) dispararClickNativo(el);
-            });
-            setTimeout(() => {
-                refrescoEnCurso = false;
-            }, 1200);
-        } else {
-            // Si el botón está dentro del menú "Más", abrir silenciosamente el menú, ejecutar y cerrar
-            const toolbar = obtenerBarraHerramientas();
-            const anclaMas = toolbar ? (toolbar.querySelector('.sapMClientNewUIQVOverflowButton, [id*="actionbuttonmenu"]') ||
-                                       Array.from(toolbar.querySelectorAll('button, .sapMBtn')).find(b => {
-                                           const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
-                                           return txt === 'más' || txt === 'mas';
-                                       })) : null;
-            if (anclaMas) {
-                const ocultarMenuTag = document.createElement('style');
-                ocultarMenuTag.id = 'c4c-silent-menu-hide';
-                ocultarMenuTag.textContent = '.sapMPopover, .sapMActionSheet { opacity: 0 !important; pointer-events: none !important; }';
-                document.head.appendChild(ocultarMenuTag);
-
-                dispararClickNativo(anclaMas);
-
-                // Reintentos con intervalos cortos para dar tiempo a que SAP monte el menú en el DOM
-                let intentos = 0;
-                const checkMenu = setInterval(() => {
-                    intentos++;
-                    const ctx = obtenerBotonActualizar();
-                    if (ctx && ctx.boton) {
-                        clearInterval(checkMenu);
-                        [ctx.boton, ctx.bdi].forEach(el => {
-                            if (el) dispararClickNativo(el);
-                        });
-                        setTimeout(() => {
-                            document.getElementById('c4c-silent-menu-hide')?.remove();
-                            refrescoEnCurso = false;
-                        }, 80);
-                    } else if (intentos >= 6) {
-                        clearInterval(checkMenu);
-                        document.getElementById('c4c-silent-menu-hide')?.remove();
-                        refrescoEnCurso = false;
-                    }
-                }, 50);
-            } else {
-                refrescoEnCurso = false;
-            }
-        }
+    const SELECTOR_MENU = '.sapMPopover, .sapMActionSheet, [role="menu"]';
+    function menusVisibles() {
+        return Array.from(document.querySelectorAll(SELECTOR_MENU)).filter(esVisible);
     }
 
     function estaEnVistaDetalleTicket() {
-        const ticketHeader = document.querySelector('.sapClientMOD, .sapClientMODHeader, .sapClientMODFacetContentObjectHeader, .sapClientExpandEmbedPaneHeaderToolbarClass');
-        if (!ticketHeader) return false;
-        return ticketHeader.offsetWidth > 0 || ticketHeader.offsetHeight > 0;
+        return Array.from(document.querySelectorAll('.sapClientMOD, .sapClientMODHeader, .sapClientMODFacetContentObjectHeader, .sapClientExpandEmbedPaneHeaderToolbarClass')).some(esVisible);
+    }
+
+    function sapOcupado() {
+        return Array.from(document.querySelectorAll('[aria-busy="true"], .sapUiLocalBusyIndicator, .sapUiBusy')).some(esVisible);
+    }
+
+    function motivoBloqueo(permitirMenu = false, campoPermitido = null) {
+        if (estaEnVistaDetalleTicket()) return 'Ticket abierto';
+        if (!obtenerBarraLista()) return 'Sin lista';
+        const activo = document.activeElement;
+        if (activo && activo !== campoPermitido && !activo.closest('#c4c-toolbar-mas-container') &&
+            (['INPUT', 'TEXTAREA', 'SELECT'].includes(activo.tagName) || activo.isContentEditable)) return 'Edición';
+        if (Array.from(document.querySelectorAll('.sapMDialog, .sapMMessageBox, [role="dialog"]'))
+            .some(el => esVisible(el) && !(permitirMenu && el.matches(SELECTOR_MENU)))) return 'Diálogo abierto';
+        if (!permitirMenu && menusVisibles().length) return 'Menú abierto';
+        if (sapOcupado()) return 'SAP ocupado';
+        return '';
+    }
+
+    function reiniciarCuenta() {
+        proximoRefresco = Date.now() + intervaloSegundos * 1000;
+        if (restantePausado !== null) restantePausado = intervaloSegundos * 1000;
+    }
+
+    function sincronizarPausa() {
+        motivoPausa = motivoBloqueo();
+        const pausado = !autoRefreshActivo || !!motivoPausa;
+        if (pausado && restantePausado === null) restantePausado = Math.max(0, proximoRefresco - Date.now());
+        if (!pausado && restantePausado !== null) {
+            proximoRefresco = Date.now() + restantePausado;
+            restantePausado = null;
+        }
+    }
+
+    function dispararClickNativo(elemento) {
+        if (!habilitado(elemento)) return;
+        // UI5 necesita la secuencia de ratón; emitir un solo click sobre el botón.
+        const rect = elemento.getBoundingClientRect();
+        for (const tipo of ['mousedown', 'mouseup', 'click']) {
+            elemento.dispatchEvent(new MouseEvent(tipo, {
+                bubbles: true, cancelable: true, view: window, button: 0,
+                buttons: tipo === 'mousedown' ? 1 : 0,
+                clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2
+            }));
+        }
+    }
+
+    const esperar = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    async function ejecutarRefresco() {
+        if (destruido || refrescoEnCurso || filtroEnCurso || motivoBloqueo()) return;
+        refrescoEnCurso = true;
+        ultimoEstado = '';
+        let menuPropio = null;
+        let botonMenu = null;
+        try {
+            const toolbar = obtenerBarraLista();
+            const rutaInicial = location.hash;
+            let boton = obtenerBotonActualizar(toolbar);
+            if (!boton) {
+                botonMenu = Array.from(toolbar.querySelectorAll('button')).find(b => habilitado(b) &&
+                    (b.matches('.sapMClientNewUIQVOverflowButton, [id*="actionbuttonmenu"]') ||
+                     /^(más|mas|more|moreactions|actions)$/i.test(b.textContent.trim())));
+                if (!botonMenu) throw new Error('No se encuentra el menú de acciones.');
+                const previos = new Set(menusVisibles());
+                dispararClickNativo(botonMenu);
+                const limiteMenu = Date.now() + 2000;
+                do {
+                    if (destruido || location.hash !== rutaInicial || estaEnVistaDetalleTicket()) return;
+                    menuPropio = menusVisibles().find(menu => !previos.has(menu)) || null;
+                    boton = obtenerBotonActualizar(menuPropio);
+                    if (boton) break;
+                    await esperar(100);
+                } while (Date.now() < limiteMenu);
+            }
+            if (!boton) throw new Error('No se encuentra una acción Refresh/Actualizar válida.');
+            // Volver a comprobar tras esperar al menú; no actuar si el usuario ha navegado.
+            if (destruido || location.hash !== rutaInicial || motivoBloqueo(true)) return;
+            dispararClickNativo(boton);
+            // Ventana mínima para que SAP anuncie carga; después respetar su estado ocupado.
+            const inicio = Date.now();
+            do {
+                await esperar(100);
+                if (destruido) return;
+                if (Date.now() - inicio >= 30000) throw new Error('SAP continúa ocupado. Autorrefresco pausado.');
+            } while (Date.now() - inicio < 1200 || sapOcupado());
+            ultimoEstado = 'Actualización solicitada';
+        } catch (error) {
+            ultimoEstado = error.message || 'No se pudo actualizar';
+            autoRefreshActivo = false;
+            console.warn('[C4C Auto-refresh]', ultimoEstado);
+        } finally {
+            // Cerrar únicamente el menú que abrió esta operación. Nunca guardar ni cancelar tickets.
+            if (!destruido && esVisible(menuPropio) && esVisible(botonMenu)) {
+                botonMenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+            }
+            refrescoEnCurso = false;
+            reiniciarCuenta();
+            if (!destruido) {
+                sincronizarPausa();
+                actualizarTemporizador();
+            }
+        }
+    }
+
+    // Filtro de búsqueda exclusivamente; nunca modifica Observaciones de un ticket.
+    function obtenerColumnaObservaciones() {
+        const toolbar = obtenerBarraLista();
+        const scope = toolbar?.closest('.sapClientMALP') || document.getElementById('mainShell-container-canvas') || document.body;
+        if (!toolbar || !scope || estaEnVistaDetalleTicket()) return null;
+        const cabecera = Array.from(scope.querySelectorAll('th[data-column-id="' + COLUMNA_OBSERVACIONES + '"]')).find(esVisible);
+        const columna = cabecera && window.sap?.ui?.getCore?.().byId(cabecera.id);
+        if (!columna || typeof columna.getFilterValue !== 'function' || typeof columna.getFiltered !== 'function') return null;
+        return { cabecera, columna };
+    }
+
+    function esFiltroLeer(columna) {
+        return !!columna?.getFiltered() && String(columna.getFilterValue() || '').trim().toUpperCase() === 'LEER';
+    }
+
+    function actualizarBotonLeer() {
+        const boton = document.getElementById('c4c-leer-btn');
+        if (!boton) return;
+        const contexto = obtenerColumnaObservaciones();
+        const activo = esFiltroLeer(contexto?.columna);
+        if (contexto && !activo) filtrosPreviosLeer.delete(contexto.columna);
+        const pressed = String(activo);
+        if (boton.getAttribute('aria-pressed') !== pressed) boton.setAttribute('aria-pressed', pressed);
+        const disabled = filtroEnCurso || refrescoEnCurso || !!motivoPausa || !contexto;
+        if (boton.disabled !== disabled) boton.disabled = disabled;
+        const titulo = errorLeer || (filtroEnCurso ? 'Aplicando filtro…' : !contexto ? 'Columna Observaciones Planificador no disponible' :
+            activo ? 'Quitar LEER y restaurar el filtro anterior de Observaciones Planificador' :
+            'Filtrar LEER en Observaciones Planificador');
+        if (boton.title !== titulo) boton.title = titulo;
+    }
+
+    async function alternarFiltroLeer() {
+        if (destruido || filtroEnCurso || refrescoEnCurso || motivoBloqueo()) return;
+        const contexto = obtenerColumnaObservaciones();
+        if (!contexto) return;
+        const { cabecera, columna } = contexto;
+        const activo = esFiltroLeer(columna);
+        const anterior = String(columna.getFilterValue() || '');
+        const destino = activo ? (filtrosPreviosLeer.get(columna) ?? '') : 'LEER';
+        const ruta = location.hash;
+        let menu = null;
+        filtroEnCurso = true;
+        errorLeer = '';
+        actualizarBotonLeer();
+        try {
+            const menusAntes = new Set(menusVisibles());
+            dispararClickNativo(cabecera);
+            const limite = Date.now() + 2000;
+            let campo = null;
+            let item = null;
+            do {
+                if (destruido || location.hash !== ruta || estaEnVistaDetalleTicket()) return;
+                const nuevoMenu = menusVisibles().find(el => !menusAntes.has(el));
+                campo = nuevoMenu && Array.from(nuevoMenu.querySelectorAll('input')).find(habilitado);
+                item = campo && window.sap?.ui?.getCore?.().byId(campo.closest('[data-sap-ui]')?.id);
+                if (item?.getMetadata?.().getName() === 'sap.ui.unified.MenuTextFieldItem' &&
+                    typeof item.setValue === 'function' && typeof item.fireSelect === 'function') {
+                    menu = item.getParent();
+                    break;
+                }
+                item = null;
+                await esperar(100);
+            } while (Date.now() < limite);
+            if (!item) throw new Error('No se pudo abrir el filtro de Observaciones Planificador.');
+            if (destruido || location.hash !== ruta || motivoBloqueo(true, campo) ||
+                obtenerColumnaObservaciones()?.columna !== columna) return;
+            // No sobrescribir si el usuario cambió el filtro mientras se abría el menú.
+            if (String(columna.getFilterValue() || '') !== anterior || String(item.getValue() || '') !== anterior) {
+                throw new Error('El filtro ha cambiado; vuelve a pulsar LEER.');
+            }
+            // Evento nativo del menú de columna: equivale a introducir el filtro y pulsar Intro.
+            item.setValue(destino);
+            item.fireSelect();
+            menu.close();
+            if (String(columna.getFilterValue() || '') !== destino) throw new Error('SAP no confirmó el valor del filtro.');
+            if (activo) filtrosPreviosLeer.delete(columna);
+            else filtrosPreviosLeer.set(columna, anterior);
+            const inicio = Date.now();
+            do {
+                await esperar(100);
+                if (destruido) return;
+                if (Date.now() - inicio >= 30000) throw new Error('SAP continúa ocupado tras aplicar el filtro.');
+            } while (Date.now() - inicio < 1200 || sapOcupado());
+        } catch (error) {
+            errorLeer = error.message || 'No se pudo aplicar LEER.';
+            console.warn('[C4C LEER]', errorLeer);
+        } finally {
+            if (!destruido) menu?.close?.();
+            filtroEnCurso = false;
+            if (!destruido) {
+                reiniciarCuenta();
+                sincronizarPausa();
+                actualizarTemporizador();
+            }
+        }
     }
 
     // =========================================================================
@@ -516,10 +643,7 @@
         let contenedor = document.getElementById('c4c-toolbar-mas-container');
 
         if (contenedor && toolbar.contains(contenedor)) {
-            const ancla = obtenerAnclaToolbar(toolbar);
-            if (ancla && contenedor.nextElementSibling !== ancla) {
-                ancla.insertAdjacentElement('beforebegin', contenedor);
-            }
+            if (toolbar.lastElementChild !== contenedor) toolbar.appendChild(contenedor);
             return;
         }
 
@@ -530,8 +654,11 @@
         contenedor.id = 'c4c-toolbar-mas-container';
 
         contenedor.innerHTML = `
+            <button type="button" id="c4c-leer-btn" class="sapMBtnBase sapMBtn sapMBarChild c4c-widget-btn" aria-pressed="false" title="Filtrar LEER en Observaciones Planificador">
+                <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner"><bdi>LEER</bdi></span>
+            </button>
             <!-- Botón Reloj / Forzar Refresco -->
-            <button id="c4c-timer-btn" class="sapMBtnBase sapMBtn sapMBarChild c4c-widget-btn" title="Clic para refrescar ahora">
+            <button type="button" id="c4c-timer-btn" class="sapMBtnBase sapMBtn sapMBarChild c4c-widget-btn" title="Clic para refrescar ahora">
                 <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner">
                     ${ICONO_REFRESH_SVG}
                     <bdi id="c4c-timer-num">
@@ -542,7 +669,7 @@
 
             <!-- Selector de Intervalo (Predeterminado: 3m) -->
             <div id="c4c-mas-select-wrapper">
-                <select id="c4c-mas-select" class="c4c-widget-select">
+                <select aria-label="Intervalo de autorrefresco" id="c4c-mas-select" class="c4c-widget-select">
                     <option value="20">20s</option>
                     <option value="30">30s</option>
                     <option value="60">1m</option>
@@ -554,18 +681,12 @@
             </div>
 
             <!-- Botón Pausa / Reanudar -->
-            <button id="c4c-mas-btn-pause" class="sapMBtnBase sapMBtn width-button-form sapMBarChild c4c-widget-btn" title="Pausar / Reanudar autorefresco">
+            <button type="button" id="c4c-mas-btn-pause" class="sapMBtnBase sapMBtn width-button-form sapMBarChild c4c-widget-btn" title="Pausar / Reanudar autorefresco">
                 <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner">
-                    <bdi id="c4c-pause-icon" style="font-size: 12px;">⏸</bdi>
+                    <bdi id="c4c-pause-icon">⏸</bdi>
                 </span>
             </button>
 
-            <!-- Botón Refresco Manual Inmediato -->
-            <button id="c4c-mas-btn-refresh" class="sapMBtnBase sapMBtn width-button-form sapMBarChild c4c-widget-btn" title="Forzar actualización ahora">
-                <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner">
-                    <bdi style="font-size: 13px; font-weight: bold;">&#8635;</bdi>
-                </span>
-            </button>
         `;
 
         // Vinculación de eventos
@@ -575,11 +696,12 @@
             const val = parseInt(e.target.value, 10);
             if (INTERVALOS_VALIDOS.includes(val)) {
                 intervaloSegundos = val;
-                localStorage.setItem(STORAGE_KEY_INTERVALO, String(intervaloSegundos));
+                try { localStorage.setItem(STORAGE_KEY_INTERVALO, String(intervaloSegundos)); } catch { /* Preferencia solo en memoria. */ }
             } else {
                 intervaloSegundos = INTERVALO_DEFAULT;
             }
-            proximoRefresco = Date.now() + (intervaloSegundos * 1000);
+            reiniciarCuenta();
+            sincronizarPausa();
             actualizarTemporizador();
         });
 
@@ -588,20 +710,16 @@
             e.preventDefault();
             e.stopPropagation();
             autoRefreshActivo = !autoRefreshActivo;
-            if (autoRefreshActivo) {
-                proximoRefresco = Date.now() + (intervaloSegundos * 1000);
-            }
+            ultimoEstado = '';
+            sincronizarPausa();
             actualizarTemporizador();
         });
 
-        const btnRefresh = contenedor.querySelector('#c4c-mas-btn-refresh');
-        if (btnRefresh) {
-            btnRefresh.addEventListener('click', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                ejecutarRefresco();
-            });
-        }
+        contenedor.querySelector('#c4c-leer-btn').addEventListener('click', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            void alternarFiltroLeer();
+        });
 
         const timerBtn = contenedor.querySelector('#c4c-timer-btn');
         if (timerBtn) {
@@ -612,162 +730,99 @@
             });
         }
 
-        const ancla = obtenerAnclaToolbar(toolbar);
-        if (ancla) {
-            ancla.insertAdjacentElement('beforebegin', contenedor);
-        } else {
-            toolbar.appendChild(contenedor);
-        }
+        toolbar.appendChild(contenedor);
     }
 
     function actualizarTemporizador() {
-        const timerNum = document.getElementById('c4c-timer-num');
-        const pauseIcon = document.getElementById('c4c-pause-icon');
-        const btnPause = document.getElementById('c4c-mas-btn-pause');
-
-        const restanteMs = Math.max(0, proximoRefresco - Date.now());
-        const segundosRestantes = Math.ceil(restanteMs / 1000);
-
-        const mins = Math.floor(segundosRestantes / 60);
-        const secs = segundosRestantes % 60;
-        const textoTiempo = mins > 0 ? `${mins}m ${secs < 10 ? '0' : ''}${secs}s` : `${secs}s`;
-
-        if (!autoRefreshActivo) {
-            if (timerNum) {
-                timerNum.textContent = 'Pausado';
-                timerNum.style.color = '#c93b2b';
-            }
-            if (pauseIcon) {
-                pauseIcon.textContent = '▶';
-            }
-            if (btnPause) {
-                btnPause.title = 'Reanudar autorefresco';
-            }
-        } else {
-            if (timerNum) {
-                timerNum.textContent = textoTiempo;
-                timerNum.style.color = '#346187';
-            }
-            if (pauseIcon) {
-                pauseIcon.textContent = '⏸';
-            }
-            if (btnPause) {
-                btnPause.title = 'Pausar autorefresco';
-            }
+        const timer = document.getElementById('c4c-timer-num');
+        const icono = document.getElementById('c4c-pause-icon');
+        const pausa = document.getElementById('c4c-mas-btn-pause');
+        const segundos = Math.ceil(Math.max(0, restantePausado ?? (proximoRefresco - Date.now())) / 1000);
+        const tiempo = segundos >= 60 ? Math.floor(segundos / 60) + 'm ' + String(segundos % 60).padStart(2, '0') + 's' : segundos + 's';
+        const texto = refrescoEnCurso ? 'Actualizando…' : !autoRefreshActivo ? 'Pausado' : motivoPausa || tiempo;
+        if (timer && timer.textContent !== texto) timer.textContent = texto;
+        if (icono && icono.textContent !== (autoRefreshActivo ? '⏸' : '▶')) icono.textContent = autoRefreshActivo ? '⏸' : '▶';
+        if (pausa) {
+            const titulo = autoRefreshActivo ? 'Pausar autorefresco' : 'Reanudar autorefresco';
+            if (pausa.title !== titulo) pausa.title = titulo;
+            const pressed = String(!autoRefreshActivo);
+            if (pausa.getAttribute('aria-pressed') !== pressed) pausa.setAttribute('aria-pressed', pressed);
         }
+        for (const id of ['c4c-timer-btn']) {
+            const boton = document.getElementById(id);
+            if (!boton) continue;
+            const disabled = refrescoEnCurso || filtroEnCurso || !!motivoPausa;
+            if (boton.disabled !== disabled) boton.disabled = disabled;
+            const titulo = ultimoEstado || motivoPausa || 'Actualizar lista ahora';
+            if (boton.title !== titulo) boton.title = titulo;
+        }
+        actualizarBotonLeer();
     }
-
-    // =========================================================================
-    // 8. BUCLE PRINCIPAL DE CONTROL (TICK POR SEGUNDO Y DETECCIÓN DE ESTADO)
-    // =========================================================================
 
     function procesarTick() {
-        asegurarEstilosCentralizados();
-        integrarWidget();
-        normalizarColumnaNivel();
-        normalizarBadgesPrioridad();
-
-        // Auto-pausa al entrar en un ticket (vista de detalle o modificación)
-        const enTicket = estaEnVistaDetalleTicket();
-        if (enTicket && !enTicketPrevio) {
-            if (autoRefreshActivo) {
-                autoRefreshActivo = false;
-                autoPausadoPorTicket = true;
-                actualizarTemporizador();
-            }
-        } else if (!enTicket && enTicketPrevio) {
-            if (autoPausadoPorTicket) {
-                autoRefreshActivo = true;
-                autoPausadoPorTicket = false;
-                proximoRefresco = Date.now() + (intervaloSegundos * 1000);
-                actualizarTemporizador();
-            }
+        if (destruido || !document.body) return;
+        // La revisión completa se hace por cambios, con respaldo cada 10 segundos.
+        if (cambiosVisuales || Date.now() - ultimaRevisionVisual > 10000) {
+            cambiosVisuales = false;
+            ultimaRevisionVisual = Date.now();
+            asegurarEstilosCentralizados();
+            integrarWidget();
+            normalizarColumnaNivel();
         }
-        enTicketPrevio = enTicket;
-
-        // Si estamos dentro de un ticket, NUNCA refrescar automáticamente
-        if (enTicket) {
-            if (autoRefreshActivo && autoPausadoPorTicket) {
-                autoRefreshActivo = false;
-            }
-            actualizarTemporizador();
-            return;
-        }
-
-        if (!autoRefreshActivo) {
-            actualizarTemporizador();
-            return;
-        }
-
-        // Salvaguarda: no interrumpir si el usuario escribe o hay un modal abierto
-        const activo = document.activeElement;
-        const escribiendo = activo && (activo.tagName === 'INPUT' || activo.tagName === 'TEXTAREA' || activo.isContentEditable);
-        const modalAbierto = !!document.querySelector('.sapMDialog:not([style*="display: none"]), .sapMMessageBox');
-
-        if (escribiendo || modalAbierto) {
-            proximoRefresco = Date.now() + 20000;
-            return;
-        }
-
+        if (!refrescoEnCurso && !filtroEnCurso) sincronizarPausa();
         actualizarTemporizador();
-
-        if (Date.now() >= proximoRefresco) {
-            ejecutarRefresco();
-        }
+        if (autoRefreshActivo && !motivoPausa && !refrescoEnCurso && !filtroEnCurso && Date.now() >= proximoRefresco) void ejecutarRefresco();
     }
 
-    // =========================================================================
-    // 9. INICIALIZACIÓN, MUTATIONOBSERVER Y RELOJ EN BACKGROUND (WEB WORKER)
-    // =========================================================================
-
-    let observerIniciado = false;
-    let observerTimeout = null;
-
-    const observer = new MutationObserver(() => {
-        if (!document.getElementById('c4c-toolbar-mas-container')) {
-            if (!observerTimeout) {
-                observerTimeout = setTimeout(() => {
-                    observerTimeout = null;
-                    integrarWidget();
-                }, 250);
-            }
-        }
+    const observer = new MutationObserver(records => {
+        if (records.some(record => {
+            const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+            return !el?.closest('#c4c-toolbar-mas-container, #c4c-extension-style');
+        })) cambiosVisuales = true;
     });
     window.__c4cARObserver = observer;
 
-    function iniciarObserver() {
-        if (observerIniciado) return;
-        const root = document.getElementById('mainShell-container-canvas') || document.body;
-        if (root) {
-            observer.observe(root, { childList: true });
-            observerIniciado = true;
-        }
-    }
-
-    // Inicio seguro según estado del documento
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => {
-            procesarTick();
-            iniciarObserver();
-        });
-    } else {
+    function iniciar() {
+        if (destruido) return;
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
         procesarTick();
-        iniciarObserver();
-    }
-
-    document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) {
-            procesarTick();
+        // El Worker mejora la regularidad, pero no evita la suspensión del navegador/SO.
+        let workerUrl;
+        try {
+            workerUrl = URL.createObjectURL(new Blob(["setInterval(() => postMessage('tick'), 1000);"], { type: 'application/javascript' }));
+            const worker = new Worker(workerUrl);
+            window.__c4cARWorker = worker;
+            worker.onmessage = procesarTick;
+            worker.onerror = () => {
+                worker.terminate();
+                if (!destruido && !window.__c4cARTimer) window.__c4cARTimer = setInterval(procesarTick, 1000);
+            };
+        } catch {
+            window.__c4cARTimer = setInterval(procesarTick, 1000);
+        } finally {
+            if (workerUrl) URL.revokeObjectURL(workerUrl);
         }
-    });
-
-    // Motor de reloj en background inmune a throttling de pestañas inactivas
-    try {
-        const blobWorker = new Blob([`setInterval(() => postMessage('tick'), 1000);`], { type: 'application/javascript' });
-        window.__c4cARWorker = new Worker(URL.createObjectURL(blobWorker));
-        window.__c4cARWorker.onmessage = () => procesarTick();
-    } catch (e) {
-        window.__c4cARTimer = setInterval(procesarTick, 1000);
     }
+
+    window.__c4cARDispose = () => {
+        destruido = true;
+        eventos.abort();
+        observer.disconnect();
+        window.__c4cARWorker?.terminate();
+        clearInterval(window.__c4cARTimer);
+        window.__c4cARWorker = null;
+        window.__c4cARTimer = null;
+        document.getElementById('c4c-toolbar-mas-container')?.remove();
+        document.getElementById('c4c-extension-style')?.remove();
+        document.querySelectorAll('.c4c-col-nivel').forEach(el => el.classList.remove('c4c-col-nivel'));
+        delete window.__c4cARInstance;
+        delete window.__c4cARDispose;
+    };
+    document.addEventListener('visibilitychange', procesarTick, { signal: eventos.signal });
+    document.addEventListener('focusin', () => { if (!refrescoEnCurso && !filtroEnCurso) { sincronizarPausa(); actualizarTemporizador(); } }, { signal: eventos.signal });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', iniciar, { once: true, signal: eventos.signal });
+    else iniciar();
+
+
 
 })();
