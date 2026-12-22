@@ -6,6 +6,8 @@ Script para Tampermonkey que añade autorrefresco y ajustes visuales en la vista
 
 - Autorrefresco configurable: añade controles a la derecha de la barra superior (cuenta atrás clicable para refrescar, selector de tiempo y botón de pausa).
 - Filtro LEER: botón para activar o quitar el filtro de "Observaciones Planificador", con indicador de estado activo y sin borrar los demás filtros.
+- Total y última actualización: muestra junto a LEER los casos de la vista, el último cambio (▲ o ▼) y la fecha y hora de la última actualización.
+- Alertas de casos: avisa con sonido si el total sube o baja y, si entra un caso CM- nuevo, resalta su fila y lo indica en el título de la pestaña. La campana silencia el sonido. Para detectar casos nuevos hay que estar en la página 1, con la lista ordenada por "Creado el" y los más recientes arriba.
 - Pausa automática: el contador se pausa de forma automática al entrar al detalle de un ticket o al escribir en un campo, para no perder cambios ni cerrar pantallas.
 - Badges de prioridad uniformes: iguala el ancho de las etiquetas de prioridad para que mantengan un diseño consistente.
 - Columna Nivel: renombra la columna de prioridad de procesamiento a "Nivel" y centra su texto, permitiendo ajustar su tamaño de forma nativa como cualquier otra columna.
