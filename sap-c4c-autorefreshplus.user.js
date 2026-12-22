@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         SAP C4C - Auto-refresh Plus
-// @version      2.26.003
+// @version      2.26.005
 // @description  Autorrefresco y mejoras visuales para tickets en SAP C4C.
 // @author       Darz
 // @match        https://*.crm.ondemand.com/*
@@ -16,8 +16,8 @@
     // =========================================================================
     // 1. METADATOS Y CONTROL DE VERSIÓN / INSTANCIA ÚNICA
     // =========================================================================
-    const SCRIPT_VERSION = '2.26.003';
-    const SCRIPT_BUILD   = 2260003; // Representación numérica para comparación secuencial
+    const SCRIPT_VERSION = '2.26.005';
+    const SCRIPT_BUILD   = 2260005; // Representación numérica para comparación secuencial
 
     if (typeof window.__c4cARInstance !== 'undefined' && window.__c4cARInstance >= SCRIPT_BUILD) {
         return;
@@ -69,9 +69,30 @@
     let restantePausado = null;
     let ultimoEstado = '';
     let destruido = false;
+    const MAX_FALLOS_SEGUIDOS = 3;
+    let fallosSeguidos = 0;
+    const ANCHO_INICIAL_NIVEL = '52px';
+    let anchoNivel = ANCHO_INICIAL_NIVEL;
+    let columnaNivel = null;
     let cambiosVisuales = true;
     let ultimaRevisionVisual = 0;
     const eventos = new AbortController();
+    const STORAGE_KEY_ALERTAS = 'c4c_alertas_vistas';
+    const STORAGE_KEY_SONIDO = 'c4c_alertas_sonido';
+    const COLUMNA_CREADO = 'kwJJTD2WuqUyZ6goqjXD_G-column';
+    const MAX_VISTAS_GUARDADAS = 5;
+    const MAX_CASOS_GUARDADOS = 400;
+    const CADUCIDAD_ALERTAS = 12 * 60 * 60 * 1000;
+    let registros = cargarRegistros();
+    let claveActual = '';
+    let firmaLista = '';
+    let repeticionesFirma = 0;
+    let firmaEvaluada = '';
+    let ultimaActualizacion = 0;
+    let avisoAlertas = '';
+    let sonidoActivo = true;
+    try { sonidoActivo = localStorage.getItem(STORAGE_KEY_SONIDO) !== '0'; } catch { /* Preferencia solo en memoria. */ }
+    let audio = null;
 
     const ICONO_REFRESH_SVG = `
         <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="display: block; margin-right: 4px; flex-shrink: 0;">
@@ -109,7 +130,7 @@
                     vertical-align: middle !important;
                     user-select: none !important;
                     position: relative !important;
-                    margin: 0 0 0 auto !important;
+                    margin: 0 0 0 8px !important;
                     flex-shrink: 0 !important;
                     padding: 0 !important;
                     height: 32px !important;
@@ -117,12 +138,10 @@
                     gap: 4px !important;
                 }
 
-                /* En monitores muy anchos, evita que la barra nativa se estire
-                 * indefinidamente y desplace sus acciones demasiado hacia la izquierda. */
-                @media (min-width: 1800px) {
-                    .sapClientMALPToolbarRow {
-                        max-width: 640px !important;
-                    }
+                /* SAP limita esta fila al 55%: con el widget dentro recortaría sus propios botones. */
+                .sapClientMALPToolbarRow:has(> #c4c-toolbar-mas-container) {
+                    max-width: none !important;
+                    min-width: max-content !important;
                 }
 
                 .c4c-widget-btn {
@@ -272,6 +291,38 @@
                     outline: 2px solid #346187 !important;
                     outline-offset: 2px !important;
                 }
+                /* Total de casos, variación y hora de la última actualización */
+                #c4c-info-btn .c4c-widget-inner {
+                    flex-direction: column !important;
+                    min-width: 78px !important;
+                    padding: 0 6px !important;
+                    line-height: 12px !important;
+                }
+                #c4c-info-fecha {
+                    font-size: 10px !important;
+                    font-weight: 400 !important;
+                }
+                #c4c-info-btn[data-cambio="sube"] .c4c-widget-inner {
+                    background-color: #fff1d6 !important;
+                    border-color: #e78c07 !important;
+                }
+                #c4c-info-btn[data-cambio="baja"] .c4c-widget-inner {
+                    background-color: #e5f3e8 !important;
+                    border-color: #2b7d2b !important;
+                }
+                #c4c-sonido-btn .c4c-widget-inner {
+                    width: 32px !important;
+                    padding: 0 !important;
+                }
+                tr.c4c-caso-nuevo > td { background-color: #fff1d6 !important; }
+
+                @media (max-width: 1400px) {
+                    #c4c-toolbar-mas-container { gap: 2px !important; }
+                    #c4c-toolbar-mas-container .c4c-widget-btn,
+                    #c4c-mas-select-wrapper { margin: 0 !important; }
+                    #c4c-info-btn .c4c-widget-inner { min-width: 70px !important; padding: 0 3px !important; }
+                }
+
                 .c4c-widget-btn:disabled { cursor: default !important; opacity: .6; }
 
                 /* -------------------------------------------------------------
@@ -299,13 +350,11 @@
 
                 /* -------------------------------------------------------------
                  * 3. COLUMNA NIVEL (Processing priority -> Nivel)
-                 * Ancho compacto aplicado solo a esta columna y sus celdas vinculadas
+                 * Solo alineación y márgenes: el ancho lo gestiona SAP (ver ajustarAnchoNivel)
                  * ------------------------------------------------------------- */
                 th.c4c-col-nivel,
                 td.c4c-col-nivel {
-                    width: 52px !important;
-                    min-width: 52px !important;
-                    max-width: 52px !important;
+                    min-width: 52px !important; /* SAP impone 100px; no fijar width para poder ensancharla */
                     padding-left: 4px !important;
                     padding-right: 4px !important;
                     box-sizing: border-box !important;
@@ -357,7 +406,7 @@
     /**
      * Localiza la columna "Processing priority" por su identidad real en el DOM de SAP
      * (UUID estable data-column-id="48c36193756d68d0ebfe9bd069f6572e-column")
-     * Renombra el texto visible a "Nivel" y aplica centrado visual sin tocar anchos ni layout.
+     * Renombra el texto visible a "Nivel" y aplica centrado visual.
      */
     function normalizarColumnaNivel() {
         const root = document.getElementById('mainShell-container-canvas') || document.body;
@@ -379,6 +428,7 @@
             }
             if (!th.classList.contains('c4c-col-nivel')) th.classList.add('c4c-col-nivel');
         }
+        ajustarAnchoNivel(cabeceras);
         const cabecerasSet = new Set(cabeceras);
         root.querySelectorAll('th.c4c-col-nivel').forEach(th => {
             if (!cabecerasSet.has(th)) th.classList.remove('c4c-col-nivel');
@@ -388,6 +438,23 @@
                 ids.has(td.getAttribute('data-sap-ui-column'));
             if (td.classList.contains('c4c-col-nivel') !== pertenece) td.classList.toggle('c4c-col-nivel', pertenece);
         });
+    }
+
+    /**
+     * Da a Nivel un ancho inicial compacto con la API de SAP, una vez por columna, para
+     * que se pueda redimensionar. Si SAP recrea la columna, conserva el último ancho.
+     */
+    function ajustarAnchoNivel(cabeceras) {
+        const th = cabeceras.find(el => esVisible(el) &&
+            (el.getAttribute('data-column-id') || '').includes('48c36193756d68d0ebfe9bd069f6572e'));
+        const columna = th && window.sap?.ui?.getCore?.().byId(th.id);
+        if (typeof columna?.getWidth !== 'function' || typeof columna.setWidth !== 'function') return;
+        if (columna === columnaNivel) {
+            anchoNivel = columna.getWidth() || anchoNivel;
+            return;
+        }
+        columnaNivel = columna;
+        if (columna.getWidth() !== anchoNivel) columna.setWidth(anchoNivel);
     }
 
     // =========================================================================
@@ -405,7 +472,9 @@
     }
 
     function obtenerBarraLista() {
-        return Array.from(document.querySelectorAll('.sapClientMALPToolbarRow, #mainShell-container-canvas .sapClientMALPToolbar')).find(esVisible) || null;
+        // Preferir la fila de acciones: su contenedor también coincide y aparece antes en el DOM.
+        return Array.from(document.querySelectorAll('.sapClientMALPToolbarRow')).find(esVisible) ||
+            Array.from(document.querySelectorAll('#mainShell-container-canvas .sapClientMALPToolbar')).find(esVisible) || null;
     }
 
     function obtenerBarraHerramientas() {
@@ -421,6 +490,27 @@
             // Examinar OWS ANTES de normalizar y aceptar solo nombres exactos.
             return !identidad.includes('ows') && /^(actualizar|refresh)$/.test(texto);
         }) || null;
+    }
+
+    /**
+     * Localiza la acción Actualizar dentro del menú "Más" SIN abrirlo. Ese menú contiene
+     * acciones que modifican tickets, así que nunca debe aparecer bajo el ratón del usuario.
+     * SAP no ofrece una vía pública: se parte del propio botón "Más" de esta lista.
+     */
+    function obtenerAccionActualizar(toolbar) {
+        const core = window.sap?.ui?.getCore?.();
+        const acciones = new Set();
+        toolbar.querySelectorAll('button').forEach(b => {
+            if (b.closest('#c4c-toolbar-mas-container')) return;
+            (core?.byId(b.id)?.mEventRegistry?.press || []).forEach(evento => {
+                const menu = evento.oListener?._oMenuWrapper?.oControl;
+                (menu?.getButtons?.() || []).forEach(accion => acciones.add(accion));
+            });
+        });
+        const validas = Array.from(acciones).filter(accion => typeof accion.firePress === 'function' &&
+            accion.getVisible() && accion.getEnabled() &&
+            /^(actualizar|refresh)$/i.test(String(accion.getText() || '').trim()));
+        return validas.length === 1 ? validas[0] : null;
     }
 
     const SELECTOR_MENU = '.sapMPopover, .sapMActionSheet, [role="menu"]';
@@ -477,55 +567,60 @@
         }
     }
 
-    const esperar = ms => new Promise(resolve => setTimeout(resolve, ms));
+    // Las esperas usan el Worker porque el navegador ralentiza setTimeout en pestañas ocultas.
+    const esperasPendientes = new Map();
+    let siguienteEspera = 0;
+
+    function esperar(ms) {
+        return new Promise(resolve => {
+            const worker = window.__c4cARWorker;
+            if (!worker) { setTimeout(resolve, ms); return; }
+            const id = ++siguienteEspera;
+            esperasPendientes.set(id, resolve);
+            worker.postMessage({ id, ms });
+        });
+    }
+
+    function resolverEsperas() {
+        esperasPendientes.forEach(resolve => resolve());
+        esperasPendientes.clear();
+    }
+
+    // Ventana mínima para que SAP anuncie carga; después respetar su estado ocupado.
+    async function esperarSap(mensajeError) {
+        const inicio = Date.now();
+        while (!destruido) {
+            await esperar(100);
+            const transcurrido = Date.now() - inicio;
+            // Comprobar primero si ha terminado: una espera ralentizada no es un fallo de SAP.
+            if (transcurrido >= 1200 && !sapOcupado()) return;
+            if (transcurrido >= 30000) throw new Error(mensajeError);
+        }
+    }
 
     async function ejecutarRefresco() {
         if (destruido || refrescoEnCurso || filtroEnCurso || motivoBloqueo()) return;
         refrescoEnCurso = true;
         ultimoEstado = '';
-        let menuPropio = null;
-        let botonMenu = null;
         try {
             const toolbar = obtenerBarraLista();
-            const rutaInicial = location.hash;
-            let boton = obtenerBotonActualizar(toolbar);
-            if (!boton) {
-                botonMenu = Array.from(toolbar.querySelectorAll('button')).find(b => habilitado(b) &&
-                    (b.matches('.sapMClientNewUIQVOverflowButton, [id*="actionbuttonmenu"]') ||
-                     /^(más|mas|more|moreactions|actions)$/i.test(b.textContent.trim())));
-                if (!botonMenu) throw new Error('No se encuentra el menú de acciones.');
-                const previos = new Set(menusVisibles());
-                dispararClickNativo(botonMenu);
-                const limiteMenu = Date.now() + 2000;
-                do {
-                    if (destruido || location.hash !== rutaInicial || estaEnVistaDetalleTicket()) return;
-                    menuPropio = menusVisibles().find(menu => !previos.has(menu)) || null;
-                    boton = obtenerBotonActualizar(menuPropio);
-                    if (boton) break;
-                    await esperar(100);
-                } while (Date.now() < limiteMenu);
-            }
-            if (!boton) throw new Error('No se encuentra una acción Refresh/Actualizar válida.');
-            // Volver a comprobar tras esperar al menú; no actuar si el usuario ha navegado.
-            if (destruido || location.hash !== rutaInicial || motivoBloqueo(true)) return;
-            dispararClickNativo(boton);
-            // Ventana mínima para que SAP anuncie carga; después respetar su estado ocupado.
-            const inicio = Date.now();
-            do {
-                await esperar(100);
-                if (destruido) return;
-                if (Date.now() - inicio >= 30000) throw new Error('SAP continúa ocupado. Autorrefresco pausado.');
-            } while (Date.now() - inicio < 1200 || sapOcupado());
+            const boton = obtenerBotonActualizar(toolbar);
+            const accion = boton ? null : obtenerAccionActualizar(toolbar);
+            if (boton) dispararClickNativo(boton);
+            else if (accion) accion.firePress();
+            else throw new Error('No se encuentra una acción Refresh/Actualizar válida.');
+            await esperarSap('SAP continúa ocupado.');
+            if (destruido) return;
+            fallosSeguidos = 0;
+            ultimaActualizacion = Date.now();
             ultimoEstado = 'Actualización solicitada';
         } catch (error) {
-            ultimoEstado = error.message || 'No se pudo actualizar';
-            autoRefreshActivo = false;
+            fallosSeguidos++;
+            ultimoEstado = (error.message || 'No se pudo actualizar') + ' (fallo ' + fallosSeguidos + ' de ' + MAX_FALLOS_SEGUIDOS + ')';
+            // Un fallo puntual se reintenta en el siguiente ciclo; solo se pausa si se repite.
+            if (fallosSeguidos >= MAX_FALLOS_SEGUIDOS) autoRefreshActivo = false;
             console.warn('[C4C Auto-refresh]', ultimoEstado);
         } finally {
-            // Cerrar únicamente el menú que abrió esta operación. Nunca guardar ni cancelar tickets.
-            if (!destruido && esVisible(menuPropio) && esVisible(botonMenu)) {
-                botonMenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
-            }
             refrescoEnCurso = false;
             reiniciarCuenta();
             if (!destruido) {
@@ -533,6 +628,177 @@
                 actualizarTemporizador();
             }
         }
+    }
+
+    // =========================================================================
+    // 6. ALERTAS: TOTAL DE CASOS Y CASOS CM- NUEVOS (SOLO LECTURA)
+    // =========================================================================
+
+    function cargarRegistros() {
+        try {
+            const datos = JSON.parse(localStorage.getItem(STORAGE_KEY_ALERTAS)) || {};
+            return Object.fromEntries(Object.entries(datos).filter(([, reg]) => reg && Date.now() - reg.t < CADUCIDAD_ALERTAS &&
+                [reg.ids, reg.vistos, reg.pendientes].every(Array.isArray)));
+        } catch { return {}; }
+    }
+
+    function guardarRegistros() {
+        registros = Object.fromEntries(Object.entries(registros).sort((a, b) => b[1].t - a[1].t).slice(0, MAX_VISTAS_GUARDADAS));
+        try { localStorage.setItem(STORAGE_KEY_ALERTAS, JSON.stringify(registros)); } catch { /* Solo en memoria. */ }
+    }
+
+    // SAP solo carga una página: se leen el total y los casos de la página visible.
+    function leerLista() {
+        const toolbar = obtenerBarraLista();
+        const scope = toolbar?.closest('.sapClientMALP');
+        if (!scope || estaEnVistaDetalleTicket()) return null;
+        const cabecera = Array.from(scope.querySelectorAll('th[data-column-id]')).find(esVisible);
+        const tabla = cabecera && window.sap?.ui?.getCore?.().byId(cabecera.id)?.getParent?.();
+        const binding = tabla?.getBinding?.('items');
+        const datos = binding?.oDataList;
+        const total = binding?.getLength?.();
+        if (!Number.isInteger(total) || datos?._bBackendRequestRunning) return null;
+        const columnas = tabla.getColumns();
+        const ordenada = columnas.find(c => c.getSorted?.());
+        const cabeceraOrden = ordenada && document.getElementById(ordenada.getId());
+        const recientesPrimero = ordenada?.getSortOrder() === 'Descending' && cabeceraOrden?.getAttribute('data-column-id') === COLUMNA_CREADO;
+        const casos = tabla.getItems().map(item => {
+            const fila = item.getDomRef?.();
+            const enlaces = Array.from(fila?.querySelectorAll('a') || [], a => a.textContent.trim());
+            return { fila, id: enlaces.find(t => /^\d{6,9}$/.test(t)), asunto: enlaces.find(t => /^(CM|INC)-/.test(t)) || '' };
+        }).filter(caso => caso.id);
+        let filtros = '';
+        try { filtros = JSON.stringify(datos?.getAppliedFilterInformation?.() || ''); } catch { /* Sin filtros legibles. */ }
+        const vista = scope.querySelector('.sapClientMCoreBaseVariantManagement')?.textContent.replace(/\([\d.,\s]+\)/g, '').trim() || '';
+        const busqueda = Array.from(toolbar.querySelectorAll('input'), i => i.value).join('|');
+        const clave = [vista, datos?._sCurrentDefaultSet, filtros, busqueda,
+            columnas.filter(c => c.getFiltered?.()).map(c => c.getId().split('-').pop() + '=' + c.getFilterValue()).join('|')].join('~');
+        return { clave, total, casos, detectaNuevos: recientesPrimero && !(datos?._iCurrentStartIndex > 0) };
+    }
+
+    function revisarLista() {
+        const lista = leerLista();
+        if (!lista) { firmaLista = ''; return; }
+        const { clave, total, casos, detectaNuevos } = lista;
+        avisoAlertas = detectaNuevos ? '' : 'Casos nuevos sin vigilar: ve a la página 1 y ordena por "Creado el", los más recientes arriba.';
+        const ids = casos.map(caso => caso.id);
+        const firma = [clave, total, detectaNuevos, ids.join()].join('~');
+        repeticionesFirma = firma === firmaLista ? repeticionesFirma + 1 : 0;
+        firmaLista = firma;
+        // Esperar a que la lista sea estable; más tiempo si se acaba de cambiar de vista o filtro.
+        if (firma !== firmaEvaluada && repeticionesFirma >= (clave === claveActual ? 1 : 4)) {
+            firmaEvaluada = firma;
+            claveActual = clave;
+            evaluarCambios(lista, ids);
+        }
+        resaltarNuevos(casos);
+    }
+
+    function evaluarCambios({ clave, total, casos, detectaNuevos }, ids) {
+        const previo = registros[clave];
+        const reg = previo || { ids: [], vistos: [], pendientes: [], variacion: 0 };
+        ultimaActualizacion = Date.now();
+        let nuevos = [];
+        let diferencia = 0;
+        if (previo) {
+            diferencia = total - previo.total;
+            if (detectaNuevos && previo.ids.length) {
+                const vistos = new Set(previo.vistos);
+                const anteriores = new Set(previo.ids);
+                // Un caso antiguo que sube desde la página 2 queda por debajo de los ya vistos: no es nuevo.
+                const ultimoConocido = casos.reduce((pos, caso, i) => anteriores.has(caso.id) ? i : pos, -1);
+                const limite = ultimoConocido < 0 ? casos.length : ultimoConocido;
+                nuevos = casos.slice(0, limite).filter(caso => caso.asunto.startsWith('CM-') && !vistos.has(caso.id)).map(caso => caso.id);
+            }
+        }
+        if (detectaNuevos) {
+            reg.ids = ids;
+            reg.vistos = Array.from(new Set([...ids, ...reg.vistos])).slice(0, MAX_CASOS_GUARDADOS);
+            reg.pendientes = [...reg.pendientes.filter(id => ids.includes(id)), ...nuevos];
+        }
+        if (diferencia) reg.variacion = diferencia;
+        reg.total = total;
+        reg.t = Date.now();
+        registros[clave] = reg;
+        guardarRegistros();
+        // En listas mezcladas con INC- el total no indica nada sobre los CM-: ahí solo avisan los nuevos.
+        const soloCM = !casos.some(caso => caso.asunto.startsWith('INC-'));
+        if (nuevos.length || (diferencia > 0 && soloCM)) sonar(true);
+        else if (diferencia < 0 && soloCM) sonar(false);
+    }
+
+    function resaltarNuevos(casos) {
+        const pendientes = new Set(registros[claveActual]?.pendientes);
+        const filas = new Set(casos.filter(caso => pendientes.has(caso.id)).map(caso => caso.fila));
+        document.querySelectorAll('tr.c4c-caso-nuevo').forEach(fila => { if (!filas.has(fila)) fila.classList.remove('c4c-caso-nuevo'); });
+        filas.forEach(fila => { if (!fila.classList.contains('c4c-caso-nuevo')) fila.classList.add('c4c-caso-nuevo'); });
+    }
+
+    function marcarVisto(id) {
+        const reg = registros[claveActual];
+        if (!reg) return;
+        reg.pendientes = id ? reg.pendientes.filter(p => p !== id) : [];
+        if (!id) reg.variacion = 0;
+        guardarRegistros();
+        actualizarInfo();
+        if (!id) document.querySelectorAll('tr.c4c-caso-nuevo').forEach(fila => fila.classList.remove('c4c-caso-nuevo'));
+    }
+
+    function sonar(sube) {
+        if (!sonidoActivo) return;
+        try {
+            audio = audio || new AudioContext();
+            const pedido = Date.now();
+            // El navegador no deja sonar hasta el primer clic en la página; no reproducir avisos atrasados.
+            void audio.resume().then(() => {
+                if (destruido || Date.now() - pedido > 2000) return;
+                (sube ? [660, 880] : [520, 390]).forEach((frecuencia, i) => {
+                    const oscilador = audio.createOscillator();
+                    const volumen = audio.createGain();
+                    const inicio = audio.currentTime + i * 0.18;
+                    oscilador.frequency.value = frecuencia;
+                    volumen.gain.setValueAtTime(0.15, inicio);
+                    volumen.gain.exponentialRampToValueAtTime(0.001, inicio + 0.17);
+                    oscilador.connect(volumen).connect(audio.destination);
+                    oscilador.start(inicio);
+                    oscilador.stop(inicio + 0.18);
+                });
+            }).catch(() => {});
+        } catch { /* Sin audio: queda el aviso visual. */ }
+    }
+
+    function ponerTexto(el, texto) {
+        if (el && el.textContent !== texto) el.textContent = texto;
+    }
+
+    function actualizarInfo() {
+        const reg = registros[claveActual];
+        const nuevos = reg?.pendientes.length || 0;
+        const variacion = reg?.variacion || 0;
+        // SAP cambia el título al navegar: se antepone el contador al que haya en cada momento.
+        const titulo = document.title.replace(/^\(\d+\) /, '');
+        const conAviso = nuevos ? '(' + nuevos + ') ' + titulo : titulo;
+        if (document.title !== conAviso) document.title = conAviso;
+        const boton = document.getElementById('c4c-info-btn');
+        if (!boton) return;
+        const dos = n => String(n).padStart(2, '0');
+        const f = new Date(ultimaActualizacion);
+        ponerTexto(document.getElementById('c4c-info-total'), (reg ? reg.total : '–') +
+            (variacion ? (variacion > 0 ? ' ▲' : ' ▼') + Math.abs(variacion) : '') + (avisoAlertas ? ' ⚠' : ''));
+        ponerTexto(document.getElementById('c4c-info-fecha'), ultimaActualizacion ?
+            dos(f.getDate()) + '/' + dos(f.getMonth() + 1) + ' ' + dos(f.getHours()) + ':' + dos(f.getMinutes()) : '–');
+        const cambio = nuevos || variacion > 0 ? 'sube' : variacion < 0 ? 'baja' : '';
+        if (boton.dataset.cambio !== cambio) boton.dataset.cambio = cambio;
+        const ayuda = [reg ? 'Casos en esta vista: ' + reg.total : 'Total no disponible',
+            nuevos ? 'Casos CM- nuevos: ' + reg.pendientes.join(', ') : '',
+            variacion ? 'Último cambio del total: ' + (variacion > 0 ? '+' : '') + variacion : '',
+            ultimaActualizacion ? 'Última actualización: ' + f.toLocaleString('es-ES') : '',
+            avisoAlertas, cambio ? 'Clic para marcar como visto' : ''].filter(Boolean).join('\n');
+        if (boton.title !== ayuda) boton.title = ayuda;
+        ponerTexto(document.getElementById('c4c-sonido-icon'), sonidoActivo ? '🔔' : '🔕');
+        const sonido = document.getElementById('c4c-sonido-btn');
+        const ayudaSonido = sonidoActivo ? 'Silenciar alertas' : 'Activar sonido de alertas';
+        if (sonido && sonido.title !== ayudaSonido) sonido.title = ayudaSonido;
     }
 
     // Filtro de búsqueda exclusivamente; nunca modifica Observaciones de un ticket.
@@ -612,12 +878,7 @@
             if (String(columna.getFilterValue() || '') !== destino) throw new Error('SAP no confirmó el valor del filtro.');
             if (activo) filtrosPreviosLeer.delete(columna);
             else filtrosPreviosLeer.set(columna, anterior);
-            const inicio = Date.now();
-            do {
-                await esperar(100);
-                if (destruido) return;
-                if (Date.now() - inicio >= 30000) throw new Error('SAP continúa ocupado tras aplicar el filtro.');
-            } while (Date.now() - inicio < 1200 || sapOcupado());
+            await esperarSap('SAP continúa ocupado tras aplicar el filtro.');
         } catch (error) {
             errorLeer = error.message || 'No se pudo aplicar LEER.';
             console.warn('[C4C LEER]', errorLeer);
@@ -654,6 +915,13 @@
         contenedor.id = 'c4c-toolbar-mas-container';
 
         contenedor.innerHTML = `
+            <!-- Total de casos, variación y última actualización -->
+            <button type="button" id="c4c-info-btn" class="sapMBtnBase sapMBtn sapMBarChild c4c-widget-btn">
+                <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner">
+                    <bdi id="c4c-info-total">–</bdi>
+                    <bdi id="c4c-info-fecha">–</bdi>
+                </span>
+            </button>
             <button type="button" id="c4c-leer-btn" class="sapMBtnBase sapMBtn sapMBarChild c4c-widget-btn" aria-pressed="false" title="Filtrar LEER en Observaciones Planificador">
                 <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner"><bdi>LEER</bdi></span>
             </button>
@@ -687,6 +955,13 @@
                 </span>
             </button>
 
+            <!-- Sonido de las alertas -->
+            <button type="button" id="c4c-sonido-btn" class="sapMBtnBase sapMBtn sapMBarChild c4c-widget-btn">
+                <span class="sapMBtnInner sapMBtnHoverable sapMBtnDefault c4c-widget-inner">
+                    <bdi id="c4c-sonido-icon">🔔</bdi>
+                </span>
+            </button>
+
         `;
 
         // Vinculación de eventos
@@ -710,9 +985,25 @@
             e.preventDefault();
             e.stopPropagation();
             autoRefreshActivo = !autoRefreshActivo;
+            fallosSeguidos = 0;
             ultimoEstado = '';
             sincronizarPausa();
             actualizarTemporizador();
+        });
+
+        contenedor.querySelector('#c4c-info-btn').addEventListener('click', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            marcarVisto();
+        });
+
+        contenedor.querySelector('#c4c-sonido-btn').addEventListener('click', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            sonidoActivo = !sonidoActivo;
+            try { localStorage.setItem(STORAGE_KEY_SONIDO, sonidoActivo ? '1' : '0'); } catch { /* Preferencia solo en memoria. */ }
+            sonar(true);
+            actualizarInfo();
         });
 
         contenedor.querySelector('#c4c-leer-btn').addEventListener('click', e => {
@@ -769,7 +1060,11 @@
             integrarWidget();
             normalizarColumnaNivel();
         }
-        if (!refrescoEnCurso && !filtroEnCurso) sincronizarPausa();
+        if (!refrescoEnCurso && !filtroEnCurso) {
+            sincronizarPausa();
+            if (motivoPausa !== 'SAP ocupado') revisarLista();
+        }
+        actualizarInfo();
         actualizarTemporizador();
         if (autoRefreshActivo && !motivoPausa && !refrescoEnCurso && !filtroEnCurso && Date.now() >= proximoRefresco) void ejecutarRefresco();
     }
@@ -789,12 +1084,22 @@
         // El Worker mejora la regularidad, pero no evita la suspensión del navegador/SO.
         let workerUrl;
         try {
-            workerUrl = URL.createObjectURL(new Blob(["setInterval(() => postMessage('tick'), 1000);"], { type: 'application/javascript' }));
+            workerUrl = URL.createObjectURL(new Blob([
+                "setInterval(() => postMessage('tick'), 1000);" +
+                "onmessage = e => setTimeout(() => postMessage(e.data.id), e.data.ms);"
+            ], { type: 'application/javascript' }));
             const worker = new Worker(workerUrl);
             window.__c4cARWorker = worker;
-            worker.onmessage = procesarTick;
+            worker.onmessage = e => {
+                if (e.data === 'tick') { procesarTick(); return; }
+                const resolve = esperasPendientes.get(e.data);
+                esperasPendientes.delete(e.data);
+                resolve?.();
+            };
             worker.onerror = () => {
                 worker.terminate();
+                if (window.__c4cARWorker === worker) window.__c4cARWorker = null;
+                resolverEsperas();
                 if (!destruido && !window.__c4cARTimer) window.__c4cARTimer = setInterval(procesarTick, 1000);
             };
         } catch {
@@ -812,12 +1117,24 @@
         clearInterval(window.__c4cARTimer);
         window.__c4cARWorker = null;
         window.__c4cARTimer = null;
+        resolverEsperas();
+        void audio?.close().catch(() => {});
+        document.title = document.title.replace(/^\(\d+\) /, '');
+        document.querySelectorAll('tr.c4c-caso-nuevo').forEach(fila => fila.classList.remove('c4c-caso-nuevo'));
         document.getElementById('c4c-toolbar-mas-container')?.remove();
         document.getElementById('c4c-extension-style')?.remove();
         document.querySelectorAll('.c4c-col-nivel').forEach(el => el.classList.remove('c4c-col-nivel'));
         delete window.__c4cARInstance;
         delete window.__c4cARDispose;
     };
+    document.addEventListener('pointerdown', e => {
+        // Desbloquear el audio con el primer clic; pulsar una fila nueva la marca como vista.
+        if (sonidoActivo && !audio) { try { audio = new AudioContext(); } catch { /* Sin audio. */ } }
+        if (audio?.state === 'suspended') void audio.resume().catch(() => {});
+        const fila = e.target.closest?.('tr.c4c-caso-nuevo');
+        const id = fila && Array.from(fila.querySelectorAll('a'), a => a.textContent.trim()).find(t => /^\d{6,9}$/.test(t));
+        if (id) { marcarVisto(id); fila.classList.remove('c4c-caso-nuevo'); }
+    }, { capture: true, signal: eventos.signal });
     document.addEventListener('visibilitychange', procesarTick, { signal: eventos.signal });
     document.addEventListener('focusin', () => { if (!refrescoEnCurso && !filtroEnCurso) { sincronizarPausa(); actualizarTemporizador(); } }, { signal: eventos.signal });
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', iniciar, { once: true, signal: eventos.signal });
